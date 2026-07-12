@@ -5,6 +5,7 @@ import os
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"  
 import pygame
 import sys
+import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 def find_sound_file():
@@ -19,6 +20,9 @@ def find_sound_file():
 MODEL_PATH = os.path.join(SCRIPT_DIR, "hand_landmarker.task")
 BLUR_KSIZE = (35, 35)  
 
+CAPTURE_DIR = os.path.join(SCRIPT_DIR, "fotokitablurimages")
+SCREENSHOT_INTERVAL = 2.0
+
 
 def detect_actual_format(path):
     try:
@@ -31,7 +35,6 @@ def detect_actual_format(path):
         return "mp3"
     if len(header) >= 2 and header[0] == 0xFF and (header[1] & 0xE0) == 0xE0:
         return "mp3"
-    # MP4/M4A container: box size (4 byte) diikuti b'ftyp'
     if len(header) >= 8 and header[4:8] == b"ftyp":
         subtype = header[8:12] if len(header) >= 12 else b""
         if subtype.strip(b"\x00 ") in (b"M4A", b"mp42", b"isom", b"M4V"):
@@ -51,7 +54,7 @@ def looks_like_valid_mp3(path):
 def init_sound(sound_path):
     pygame.mixer.init()
 
-    if not os.path.exists(sound_path):
+    if sound_path is None or not os.path.exists(sound_path):
         return None
 
     if not looks_like_valid_mp3(sound_path):
@@ -89,7 +92,7 @@ def init_hand_landmarker():
     if not os.path.exists(MODEL_PATH):
         _fail_model_setup(f"Model file tidak ditemukan: {MODEL_PATH}")
     size_bytes = os.path.getsize(MODEL_PATH)
-    MIN_EXPECTED_SIZE = 1_000_000  # 1 MB, model asli jauh lebih besar dari ini
+    MIN_EXPECTED_SIZE = 1_000_000
     if size_bytes < MIN_EXPECTED_SIZE:
         _fail_model_setup(
             f"Model file di {MODEL_PATH} ukurannya cuma {size_bytes} byte -- "
@@ -147,20 +150,31 @@ def is_peace_sign(hand_landmarks):
     return index_up and middle_up and ring_down and pinky_down and thumb_down
 
 
-def get_finger_states(hand_landmarks):
-    return {
-        "index": is_finger_extended(hand_landmarks, 8, 6),
-        "middle": is_finger_extended(hand_landmarks, 12, 10),
-        "ring": is_finger_extended(hand_landmarks, 16, 14),
-        "pinky": is_finger_extended(hand_landmarks, 20, 18),
-        "thumb": not is_thumb_folded(hand_landmarks),  
-    }
+def cekrek(frame):
+    now = time.time()
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    photo_path = os.path.join(
+        CAPTURE_DIR, f"foto_{timestamp}_{int(now * 1000) % 1000:03d}.png"
+    )
+    cv2.imwrite(photo_path, frame)
+    print(f"[INFO] Foto disimpan: {photo_path}")
+    return photo_path
 
 
-def draw_landmarks(frame, hand_landmarks, w, h):
-    for lm in hand_landmarks:
-        x, y = int(lm.x * w), int(lm.y * h)
-        cv2.circle(frame, (x, y), 4, (0, 255, 0), -1)
+def mulai_rekam(w, h, fps):
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    video_path = os.path.join(CAPTURE_DIR, f"video_{timestamp}.mp4")
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(video_path, fourcc, fps, (w, h))
+    print(f"[INFO] Mulai rekam video: {video_path}")
+    return writer
+
+
+def terapkan_blur(frame):
+    frame = cv2.GaussianBlur(frame, BLUR_KSIZE, 0)
+    cv2.putText(frame, "Sok ganteng njir", (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+    return frame
 
 
 def main():
@@ -172,16 +186,32 @@ def main():
     sound = init_sound(sound_path)
     landmarker = init_hand_landmarker()
 
+    os.makedirs(CAPTURE_DIR, exist_ok=True)
+
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         print("[ERROR] Kamera tidak bisa diakses. Cek apakah device dipakai "
               "aplikasi lain atau permission kamera belum diizinkan.")
         sys.exit(1)
-    CONSISTENCY_FRAMES = 5 
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 1:
+        fps = 30.0
+        print(f"[WARNING] Kamera tidak melaporkan FPS yang valid, pakai "
+              f"asumsi {fps} fps buat video output. Kalau hasil rekaman "
+              f"kerasa terlalu cepat/lambat, itu sebabnya.")
+
+    CONSISTENCY_FRAMES = 5
     raw_streak = 0
     raw_streak_value = False
-    gesture_state = False       
+    gesture_state = False
     gesture_state_prev = False
+
+    capturing = False
+    capture_start_time = None
+    capture_duration = None
+    video_writer = None
+    last_screenshot_time = None
 
     print("Tekan 'q' untuk keluar.")
 
@@ -200,22 +230,12 @@ def main():
             result = landmarker.detect(mp_image)
 
             raw_detected = False
-            DEBUG_OVERLAY = os.environ.get("GESTURE_DEBUG") == "1"
 
             if result.hand_landmarks:
                 for hand_landmarks in result.hand_landmarks:
                     if is_peace_sign(hand_landmarks):
                         raw_detected = True
 
-                    if DEBUG_OVERLAY:
-                        draw_landmarks(frame, hand_landmarks, w, h)
-                        states = get_finger_states(hand_landmarks)
-                        y0 = 70
-                        for i, (finger, extended) in enumerate(states.items()):
-                            color = (0, 255, 0) if extended else (0, 0, 255)
-                            label = f"{finger}: {'UP' if extended else 'DOWN'}"
-                            cv2.putText(frame, label, (20, y0 + i * 25),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
             if raw_detected == raw_streak_value:
                 raw_streak += 1
             else:
@@ -225,25 +245,59 @@ def main():
             if raw_streak >= CONSISTENCY_FRAMES:
                 gesture_state = raw_streak_value
 
-            if gesture_state:
-                frame = cv2.GaussianBlur(frame, BLUR_KSIZE, 0)
-                cv2.putText(frame, "Sok ganteng njir", (20, 40),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+            if gesture_state and not gesture_state_prev and not capturing:
+                capturing = True
+                capture_start_time = time.time()
+                last_screenshot_time = None
 
-            if gesture_state and not gesture_state_prev:
                 if sound is not None:
                     sound.play()
-            elif not gesture_state and gesture_state_prev:
-                if sound is not None:
-                    sound.stop()
+                    capture_duration = sound.get_length()
+                else:
+                    capture_duration = 5.0
+                    print("[WARNING] Tidak ada file audio, video capture "
+                          "pakai durasi default 5 detik.")
+
+                video_writer = mulai_rekam(w, h, fps)
+
+            if gesture_state:
+                frame = terapkan_blur(frame)
+
+            if capturing:
+                elapsed = time.time() - capture_start_time
+                remaining = max(0, capture_duration - elapsed)
+                cv2.putText(frame, f"REC {remaining:.1f}s", (20, h - 20),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+
+                now = time.time()
+                if (last_screenshot_time is None
+                        or now - last_screenshot_time >= SCREENSHOT_INTERVAL):
+                    cekrek(frame)
+                    last_screenshot_time = now
+
+                if video_writer is not None:
+                    video_writer.write(frame)
+
+                if elapsed >= capture_duration:
+                    capturing = False
+                    if video_writer is not None:
+                        video_writer.release()
+                        video_writer = None
+                    print("[INFO] Sesi capture selesai (audio/durasi habis).")
 
             gesture_state_prev = gesture_state
 
-            cv2.imshow("Foto Kita Blur", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            WINDOW_NAME = "Foto Kita Blur"
+            cv2.imshow(WINDOW_NAME, frame)
+
+            key_pressed = cv2.waitKey(1) & 0xFF
+            window_closed = cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1
+            if key_pressed == ord("q") or window_closed:
                 break
     finally:
         cap.release()
+        if video_writer is not None:
+            video_writer.release()
         cv2.destroyAllWindows()
         landmarker.close()
 
